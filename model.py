@@ -14,6 +14,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
+import matplotlib.pyplot as plt
 
 class LayerNorm(nn.Module):
     """ LayerNorm but with an optional bias. PyTorch doesn't support simply bias=False """
@@ -303,13 +304,16 @@ class GPT(nn.Module):
         return mfu
 
     @torch.no_grad()
-    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None):
+    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None, show_probs = False, decode = None, fixed_response = None):
         """
         Take a conditioning sequence of indices idx (LongTensor of shape (b,t)) and complete
         the sequence max_new_tokens times, feeding the predictions back into the model each time.
         Most likely you'll want to make sure to be in model.eval() mode of operation for this.
         """
-        for _ in range(max_new_tokens):
+        # initialise log prob
+        log_prob_sum = 0.0
+
+        for i in range(max_new_tokens):
             # if the sequence context is growing too long we must crop it at block_size
             idx_cond = idx if idx.size(1) <= self.config.block_size else idx[:, -self.config.block_size:]
             # forward the model to get the logits for the index in the sequence
@@ -323,8 +327,43 @@ class GPT(nn.Module):
             # apply softmax to convert logits to (normalized) probabilities
             probs = F.softmax(logits, dim=-1)
             # sample from the distribution
-            idx_next = torch.multinomial(probs, num_samples=1)
+            # if fixed response, use the next fixed token else just sample like normal
+            if fixed_response is not None:
+                idx_next = torch.tensor([[fixed_response[i]]], dtype =torch.long, device = idx.device)
+            else:
+                idx_next = torch.multinomial(probs, num_samples=1)
+            # extract the tensor value from an array of shape (1,1) (2d)
+            # and accumulate log probability of the selected token and turn the tensor into a python float
+            log_prob_sum += torch.log(probs[0, idx_next.item()]).item()
+            # get the current text
+            current_text = decode(idx[0].tolist()) if decode is not None else (str(idx[0].tolist()))
             # append sampled index to the running sequence and continue
             idx = torch.cat((idx, idx_next), dim=1)
 
-        return idx
+            if show_probs:
+                # get the top 10 probabilities and their token indices
+                top_probs, top_indices = torch.topk(probs[0], 10)
+                # move tensors to cpu and convert to numpy for graphing
+                top_probs = top_probs.cpu().detach().numpy()
+                top_indices = top_indices.cpu().detach().numpy()
+                # decode each token index into a readable string
+                if decode is not None:
+                    token_labels = [repr(decode([int(idx_i)]))for idx_i in top_indices]
+                else:
+                    # else just use raw token numbers if decode = None
+                    token_labels = [str(idx_i) for idx_i in top_indices]
+                # colour selected token
+                colours = ["purple" if idx_i == idx_next.item() else "gray" for idx_i in top_indices]
+                # Create plot
+                plt.figure(figsize = (12, 5))
+                plt.bar(range(10), top_probs, color = colours)
+                plt.xticks(range(10), token_labels, rotation=90)
+                plt.xlabel("Token")
+                plt.ylabel("Probability")
+                plt.title(f"Top 10 most likely tokens\n Current Text = {current_text}")
+                plt.tight_layout()
+                plt.show()
+        #Convert back into original probability scale, by converting it into a python float
+        sequence_prob = torch.exp(torch.tensor(log_prob_sum)).item()
+
+        return idx, sequence_prob
